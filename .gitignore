@@ -153,3 +153,12 @@ Desktop.ini
 *~
 .directory
 .Trash-*
+
+# Local working data (not for commit)
+.cache/
+.claude/
+.playwright-mcp/
+veo-page/
+video/
+*.png
+examples/soccer/data/
