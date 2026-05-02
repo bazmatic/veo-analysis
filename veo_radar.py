@@ -41,6 +41,7 @@ from veo_panorama import build_remap, stitch_frame
 sys.path.insert(0, str(HERE / "examples" / "soccer"))
 from sports.annotators.soccer import draw_pitch, draw_points_on_pitch  # noqa: E402
 from sports.common.team import TeamClassifier  # noqa: E402
+from sports.common.tracking import SmootherConfig, TrackSmoother  # noqa: E402
 from sports.configs.soccer import SoccerPitchConfiguration  # noqa: E402
 
 PARENT = HERE / "examples" / "soccer"
@@ -490,20 +491,8 @@ def main(args):
         lost_track_buffer=int(fps * 1.5),  # 1.5 seconds of grace
     )
 
-    # Per-tracker rolling-history for class/team stabilisation, plus a
-    # persistent tracks dict for object persistence on the radar. Each entry:
-    #   tracks[tid] = {
-    #       'world_xz': np.array([x, z]),       # EMA-smoothed world position
-    #       'class_id': int,                     # majority-vote class
-    #       'team_id': int,                      # majority-vote team
-    #       'class_history': list[int],
-    #       'team_history': list[int],
-    #       'last_seen': int,                    # frame_count of last detection
-    #   }
-    HISTORY = 15  # frames over which class/team votes are tallied
-    PERSIST_FRAMES = int(fps * 0.5)  # keep showing a track for 0.5s after last seen
+    smoother = TrackSmoother(SmootherConfig.metres(fps=fps))
     FEET_OFFSET = args.feet_offset_factor
-    tracks: dict[int, dict] = {}
 
     pitch_bounds = (args.pitch_length, args.pitch_width)
 
@@ -599,106 +588,31 @@ def main(args):
         else:
             frame_team_ids = np.full(len(merged), 0, dtype=int)
 
-        # Update the persistent tracks dict for tracks seen this frame.
-        # Smoothing strategy:
-        #  - keep last POS_HISTORY raw measurements per track
-        #  - compute predicted next pos = last_smoothed + median_velocity
-        #  - clamp how far the smoothed position can move per frame
-        #    to MAX_STEP_M (15 m/s × frame_time, very generous for footballers)
-        #  - reject measurements that disagree with the prediction by more
-        #    than OUTLIER_THRESHOLD_M (treat as noise; don't update history)
-        POS_HISTORY = 8         # ~0.27s at 30fps
-        MAX_STEP_M = 15.0 / fps  # cap per-frame smoothed displacement
-        OUTLIER_THRESHOLD_M = 5.0  # measurement-vs-prediction disagreement that flags an outlier
+        # Smooth + stabilise tracks. Positions are world-space (x, z) in metres.
         if merged.tracker_id is not None and len(merged) > 0:
-            for i, tid in enumerate(merged.tracker_id):
-                if tid is None or tid < 0:
-                    continue
-                tid = int(tid)
-                new_xz = np.array([world[i, 0], world[i, 2]], dtype=np.float64)
-                t = tracks.get(tid)
-                if t is None:
-                    t = {
-                        "world_xz": new_xz,
-                        "raw_history": [new_xz.copy()],
-                        "class_id": int(merged.class_id[i]),
-                        "team_id": int(frame_team_ids[i]),
-                        "class_history": [int(merged.class_id[i])],
-                        "team_history": [int(frame_team_ids[i])],
-                        "last_seen": frame_count,
-                    }
-                    tracks[tid] = t
-                else:
-                    # Predict where the track should be, using median velocity
-                    # over the recent history. Falls back to "no movement"
-                    # when history is too short.
-                    raw = t["raw_history"]
-                    if len(raw) >= 3:
-                        # frame-to-frame deltas; median is robust to one-off jumps
-                        deltas = np.array([raw[k] - raw[k - 1] for k in range(1, len(raw))])
-                        velocity = np.median(deltas, axis=0)
-                    else:
-                        velocity = np.zeros(2)
-                    predicted = t["world_xz"] + velocity
-
-                    # Outlier detection: if the new measurement disagrees
-                    # with the prediction by more than the threshold, don't
-                    # let it pull the smoothed position. Still record it in
-                    # raw_history so a sustained move eventually wins.
-                    disagreement = np.linalg.norm(new_xz - predicted)
-                    if disagreement > OUTLIER_THRESHOLD_M:
-                        # Reject: keep predicted position, no measurement update
-                        target = predicted
-                    else:
-                        # Accept: average prediction with measurement, weighted
-                        # by inverse disagreement. Clamp displacement.
-                        weight = 0.5  # equal weight when measurement is plausible
-                        target = (1.0 - weight) * predicted + weight * new_xz
-
-                    # Clamp displacement to MAX_STEP_M
-                    step = target - t["world_xz"]
-                    step_norm = np.linalg.norm(step)
-                    if step_norm > MAX_STEP_M:
-                        step = step * (MAX_STEP_M / step_norm)
-                    t["world_xz"] = t["world_xz"] + step
-
-                    # Update raw history (always, so velocity estimation
-                    # learns about even sudden actual movement after a few frames)
-                    raw.append(new_xz.copy())
-                    if len(raw) > POS_HISTORY:
-                        raw.pop(0)
-
-                    t["class_history"].append(int(merged.class_id[i]))
-                    t["team_history"].append(int(frame_team_ids[i]))
-                    if len(t["class_history"]) > HISTORY:
-                        t["class_history"].pop(0)
-                        t["team_history"].pop(0)
-                    t["class_id"] = max(set(t["class_history"]), key=t["class_history"].count)
-                    t["team_id"] = max(set(t["team_history"]), key=t["team_history"].count)
-                    t["last_seen"] = frame_count
-
-        # Garbage-collect stale tracks (haven't been seen for a long time)
-        # and pick the live ones to render.
-        live_tids: list[int] = []
-        for tid, t in list(tracks.items()):
-            if frame_count - t["last_seen"] > PERSIST_FRAMES * 6:
-                # ~3 seconds with no detection -> drop entirely
-                del tracks[tid]
-            elif frame_count - t["last_seen"] <= PERSIST_FRAMES:
-                live_tids.append(tid)
+            world_xz = world[:, [0, 2]]
+            smoother.update(
+                frame_count,
+                merged.tracker_id,
+                world_xz,
+                merged.class_id,
+                frame_team_ids,
+            )
+        else:
+            smoother.update(frame_count, [], np.zeros((0, 2)), [], [])
 
         # Render
         pano = stitch_frame(frame, lm, rm, bl)
 
-        if live_tids:
-            world_xyz = np.zeros((len(live_tids), 3))
-            team_arr = np.zeros(len(live_tids), dtype=int)
-            track_arr = np.array(live_tids, dtype=int)
-            for i, tid in enumerate(live_tids):
-                t = tracks[tid]
-                world_xyz[i, 0] = t["world_xz"][0]
-                world_xyz[i, 2] = t["world_xz"][1]
-                team_arr[i] = t["team_id"]
+        live_tracks = list(smoother.live)
+        if live_tracks:
+            world_xyz = np.zeros((len(live_tracks), 3))
+            team_arr = np.zeros(len(live_tracks), dtype=int)
+            track_arr = np.array([t.tracker_id for t in live_tracks], dtype=int)
+            for i, t in enumerate(live_tracks):
+                world_xyz[i, 0] = t.position[0]
+                world_xyz[i, 2] = t.position[1]
+                team_arr[i] = t.team_id
             radar = _render_radar(
                 world_xyz, team_arr, calibration,
                 track_ids=track_arr, team_colours_bgr=team_colours,

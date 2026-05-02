@@ -50,6 +50,7 @@ from veo_panorama import build_remap, stitch_frame  # noqa: E402
 sys.path.insert(0, str(HERE / "examples" / "soccer"))
 from sports.annotators.soccer import draw_pitch, draw_points_on_pitch  # noqa: E402
 from sports.common.team import TeamClassifier  # noqa: E402
+from sports.common.tracking import LiveTrack, SmootherConfig, TrackSmoother  # noqa: E402
 from sports.common.view import ViewTransformer  # noqa: E402
 from sports.configs.soccer import SoccerPitchConfiguration  # noqa: E402
 
@@ -319,10 +320,10 @@ def _build_pitch_homography(
 # ---------------------------------------------------------------------------
 
 def _render_radar_from_tracks(
-    tracks: dict, frame_count: int, persist_frames: int,
+    live_tracks: list[LiveTrack],
     team_colours_bgr: dict,
 ) -> np.ndarray:
-    """Render radar pitch dots for all currently-live tracks, using their
+    """Render radar pitch dots for the supplied live tracks, using their
     stable smoothed pitch position and stable team_id."""
     pitch = draw_pitch(config=CONFIG)
     DEFAULT_BGR = {0: (147, 20, 255), 1: (255, 191, 0), 2: (0, 215, 255)}
@@ -331,10 +332,8 @@ def _render_radar_from_tracks(
 
     # Group live tracks by team for batched draw
     by_team: dict[int, list[tuple[int, np.ndarray]]] = {0: [], 1: [], 2: []}
-    for tid, t in tracks.items():
-        if frame_count - t["last_seen"] > persist_frames:
-            continue
-        by_team.setdefault(int(t["team_id"]), []).append((tid, t["pitch_xy"]))
+    for t in live_tracks:
+        by_team.setdefault(int(t.team_id), []).append((t.tracker_id, t.position))
 
     scale_x = pitch.shape[1] / CONFIG.length
     scale_y = pitch.shape[0] / CONFIG.width
@@ -446,12 +445,7 @@ def main(args):
     #   class_id, team_id: majority-vote stable classifications
     #   class_history, team_history: vote buffers
     #   last_seen: frame_count of last detection
-    HISTORY = 15
-    POS_HISTORY = 8
-    PERSIST_FRAMES = int(fps * 0.5)
-    MAX_STEP_CM = (15.0 / fps) * 100  # 15 m/s -> per-frame max step in cm
-    OUTLIER_THRESHOLD_CM = 500  # 5 m disagreement = outlier
-    tracks: dict[int, dict] = {}
+    smoother = TrackSmoother(SmootherConfig.centimetres(fps=fps))
 
     pitch_max_x_cm = CONFIG.length + 200  # +2m slack (cm)
     pitch_max_y_cm = CONFIG.width + 200
@@ -527,63 +521,14 @@ def main(args):
         else:
             frame_team = np.full(len(det), 0, dtype=int)
 
-        # Update tracks dict (smoothing + voting)
+        # Smooth + stabilise tracks. Positions are pitch-space (x, y) in cm.
         if det.tracker_id is not None and len(det) > 0:
-            for i in range(len(det)):
-                tid = det.tracker_id[i]
-                if tid is None or tid < 0:
-                    continue
-                tid = int(tid)
-                meas_xy = pitch_cm[i].astype(np.float64)  # cm
-                t = tracks.get(tid)
-                if t is None:
-                    tracks[tid] = {
-                        "pitch_xy": meas_xy.copy(),
-                        "raw_history": [meas_xy.copy()],
-                        "class_id": int(det.class_id[i]),
-                        "team_id": int(frame_team[i]),
-                        "class_history": [int(det.class_id[i])],
-                        "team_history": [int(frame_team[i])],
-                        "last_seen": fc,
-                    }
-                    continue
-                raw = t["raw_history"]
-                if len(raw) >= 3:
-                    deltas = np.array([raw[k] - raw[k - 1] for k in range(1, len(raw))])
-                    velocity = np.median(deltas, axis=0)
-                else:
-                    velocity = np.zeros(2)
-                predicted = t["pitch_xy"] + velocity
-                disagreement = float(np.linalg.norm(meas_xy - predicted))
-                if disagreement > OUTLIER_THRESHOLD_CM:
-                    target = predicted
-                else:
-                    target = 0.5 * predicted + 0.5 * meas_xy
-                step = target - t["pitch_xy"]
-                step_norm = float(np.linalg.norm(step))
-                if step_norm > MAX_STEP_CM:
-                    step = step * (MAX_STEP_CM / step_norm)
-                t["pitch_xy"] = t["pitch_xy"] + step
-
-                raw.append(meas_xy.copy())
-                if len(raw) > POS_HISTORY:
-                    raw.pop(0)
-                t["class_history"].append(int(det.class_id[i]))
-                t["team_history"].append(int(frame_team[i]))
-                if len(t["class_history"]) > HISTORY:
-                    t["class_history"].pop(0)
-                    t["team_history"].pop(0)
-                t["class_id"] = max(set(t["class_history"]), key=t["class_history"].count)
-                t["team_id"] = max(set(t["team_history"]), key=t["team_history"].count)
-                t["last_seen"] = fc
-
-        # Garbage-collect tracks that haven't been seen for a long time
-        for tid in list(tracks.keys()):
-            if fc - tracks[tid]["last_seen"] > PERSIST_FRAMES * 6:
-                del tracks[tid]
+            smoother.update(fc, det.tracker_id, pitch_cm, det.class_id, frame_team)
+        else:
+            smoother.update(fc, [], np.zeros((0, 2)), [], [])
 
         # Render
-        radar = _render_radar_from_tracks(tracks, fc, PERSIST_FRAMES, team_colours)
+        radar = _render_radar_from_tracks(list(smoother.live), team_colours)
         radar_resized = cv2.resize(radar, (OUT_W, RADAR_H))
         canvas = np.zeros((OUT_H, OUT_W, 3), dtype=np.uint8)
         canvas[:PANO_H] = pano
